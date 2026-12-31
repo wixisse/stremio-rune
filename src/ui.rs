@@ -35,16 +35,16 @@ fn label(s: impl Into<String>, size: f32, weight: f32, color: Color) -> El {
     text(s).font(TextStyle::new(size, weight)).color(color)
 }
 
-/// Frosted panel: a faint white wash and hairline over whatever is behind it.
+/// A translucent dark panel with a hairline. Deliberately flat: Rune's backdrop blur is costly
+/// on every frame the content behind moves or the panel fades (it flickered while pages
+/// cross-faded and lagged on Linux), so glass keeps a solid-enough dark wash instead.
 fn glass(e: El) -> El {
-    e.fill(ink(0.07)).border(1.0, ink(0.12)).backdrop_blur(24.0)
+    e.fill(bg().alpha(0.78)).border(1.0, ink(0.12))
 }
 
-/// `glass`'s look without its blur, for what always sits on the page's flat background, where
-/// blurring shows the same colour: it costs no blur passes, and leaves Rune's few blurs a frame
-/// (four) to glass over content, such as the nav.
+/// Flat hairline wash for cards that always sit on the page's plain background.
 fn glass_flat(e: El) -> El {
-    e.fill(ink(0.07)).border(1.0, ink(0.12))
+    e.fill(bg().alpha(0.72)).border(1.0, ink(0.12))
 }
 
 fn tap(e: El) -> El { e.cursor(Cursor::Pointer).press_scale(0.97) }
@@ -247,7 +247,7 @@ fn sheet(s: &State) -> [El; 2] {
             })
     };
     let panel = col().key("sheet").w(500.0).pin(None, Some(0.0), Some(0.0), Some(0.0)).pt(28.0 + top(s)).px(24.0).gap(20.0)
-        .fill(bg().alpha(0.9)).backdrop_blur(30.0).border(1.0, ink(0.08)).shadow(0.0, 40.0, Color::BLACK.alpha(0.5))
+        .fill(bg().alpha(0.94)).border(1.0, ink(0.08)).shadow(0.0, 40.0, Color::BLACK.alpha(0.5))
         .transition(Transition::offset(500.0, 0.0).combined(Transition::opacity()))
         .child(head)
         .child(col().w_full().pb(14.0).scroll(ScrollSpec { stick_bottom: false }).grow(1.0).shrink().min_h(0.0).child(list));
@@ -318,12 +318,24 @@ fn hero(s: &State) -> El {
         if on && s.focused { dot = dot.child(dot_fill(s)) }
         dots = dots.child(tap(dot).on_press(move |s: &mut State| show_hero(s, i)));
     }
-    let [image, side, fade, scrim] = backdrop_layer(s, hero_img(backdrop(m)).as_deref());
-    // Keyed by title so a change cross-fades: the old image fades out as the new one fades in.
-    let image = image.key(format!("hero-{}", s_(&m["id"])));
+    let [_, side, fade, scrim] = backdrop_layer(s, None);
+    // Backdrop layers from `sync_hero_backdrop`: the previous decoded image stays underneath
+    // while the current one fades in over it, so a turn never flashes a dark placeholder.
+    let mut layers = vec![all(el().fill(ink(0.05)))];
+    for key in [s.hero_prev.as_ref(), s.hero_bg.as_ref()].into_iter().flatten() {
+        if let Some(img) = s.images.get(key) {
+            layers.push(all(el().key(format!("hero-bg-{key}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(Transition::opacity())));
+        }
+    }
     // From the window top, under the title strip; what's in it stays below the strip.
-    el().key("hero").w_full().h(HERO_H + top(s))
-        .child(image).child(side).child(fade).child(scrim)
+    // The hero's element also asks for its current backdrop on layout (the picture helpers
+    // only request images they render; the backdrop layers are driven by `sync_hero_backdrop`).
+    let mut hero = el().key("hero").w_full().h(HERO_H + top(s));
+    if let Some(key) = hero_img(backdrop(m)) {
+        hero = hero.on_layout_tx(move |s: &mut State, _, tx| { tx.live_only(); want(s, [key.clone()]); });
+    }
+    for layer in layers { hero = hero.child(layer) }
+    hero.child(side).child(fade).child(scrim)
         .child(info.pin(Some(PAD), None, None, Some(40.0)))
         .child(dots.pin(None, None, Some(PAD), Some(56.0)))
 }

@@ -48,7 +48,7 @@ const HERO_PICKS: usize = 5;
 const UP_NEXT: usize = usize::MAX;
 /// The Watchlist's Home row (the library proper, `State::saved`).
 const WATCHLIST: usize = usize::MAX - 1;
-const HERO_EVERY: Duration = Duration::from_secs(4);
+const HERO_EVERY: Duration = Duration::from_secs(6);
 /// Width of the hero's current dot, which fills over `HERO_EVERY`.
 const DOT_W: f32 = 28.0;
 
@@ -64,7 +64,7 @@ fn image_budget() -> usize {
 /// without the network (a card's file is a tenth of its pixels).
 const FILE_BUDGET: usize = 32 << 20;
 /// Image fetch threads: enough to hide latency, few enough that the first images aren't starved.
-const IMAGE_WORKERS: usize = 6;
+const IMAGE_WORKERS: usize = 8;
 
 /// Image bytes fetched so far, for `measure_home_images`.
 static DOWNLOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -185,6 +185,11 @@ struct State {
     /// The current dot's fill: [x, y, w, h] from empty to full over `HERO_EVERY`.
     hero_fill: Tween<[f32; 4]>,
     hero_round: u64,
+    /// The hero backdrop image keys in play: `hero_bg` is the newest decoded backdrop, and
+    /// `hero_prev` stays behind it so the next backdrop fades in over the last instead of
+    /// flashing a placeholder while it downloads.
+    hero_bg: Option<String>,
+    hero_prev: Option<String>,
     /// The app window has focus (`on_focus`; a window Windows never activated hears nothing).
     /// Out of focus the hero holds still, so an idle app in the background draws nothing.
     focused: bool,
@@ -384,6 +389,8 @@ fn state() -> State {
         hero_at: Instant::now(),
         hero_fill: dot_fill(),
         hero_round: 0,
+        hero_bg: None,
+        hero_prev: None,
         focused: false,
         images: HashMap::new(),
         lru: HashMap::new(),
@@ -711,6 +718,20 @@ impl Files {
     }
 }
 
+/// One shared HTTP agent for image downloads: keep-alive and connection pooling save a TLS
+/// handshake per poster instead of opening a fresh connection for every image.
+fn image_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
+            .build()
+            .new_agent()
+    })
+}
+
 /// Fetch (or find in `files`) and decode an image key (a URL, sized by `sized` or else capped
 /// at 1280 px wide). Decoding here also covers WebP, which metahub serves and Rune's ImageCache
 /// can't decode on desktop.
@@ -721,7 +742,7 @@ fn load_image(key: &str, files: &Mutex<Files>) -> Option<image::RgbaImage> {
         let file = match file {
             Some(f) => f,
             None => {
-                let f: Arc<[u8]> = ureq::get(u).call().ok()?.body_mut().read_to_vec().ok()?.into();
+                let f: Arc<[u8]> = image_agent().get(u).call().ok()?.body_mut().read_to_vec().ok()?.into();
                 DOWNLOADED.fetch_add(f.len(), std::sync::atomic::Ordering::Relaxed);
                 files.lock().unwrap().put(u, f.clone());
                 f
@@ -764,6 +785,25 @@ fn want(s: &mut State, urls: impl IntoIterator<Item = String>) {
     for u in urls {
         if let Some(e) = s.lru.get_mut(&u) { e.1 = s.tick }
         if s.requested.insert(u.clone()) { q.push_back(u) }
+    }
+    ready.notify_all();
+}
+
+/// Like `want`, but puts the images at the front of the queue: the hero's backdrops load
+/// before the wall of posters queued behind them.
+fn want_priority(s: &mut State, urls: impl IntoIterator<Item = String>) {
+    let queue = s.queue.clone();
+    let (q, ready) = &*queue;
+    let mut q = q.lock().unwrap();
+    if s.queue_page != s.page {
+        for k in q.drain(..) { s.requested.remove(&k); }
+        s.queue_page = s.page;
+    }
+    s.tick += 1;
+    let urls: Vec<String> = urls.into_iter().collect();
+    for u in urls.into_iter().rev() {
+        if let Some(e) = s.lru.get_mut(&u) { e.1 = s.tick }
+        if s.requested.insert(u.clone()) { q.push_front(u) }
     }
     ready.notify_all();
 }
@@ -1302,7 +1342,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 // and the next's now; each turn then fetches the one after (`show_hero`).
                 let feeds = hero_sources(s).contains(&HeroSource::Catalog(i));
                 s.items.insert(i, items);
-                if feeds { let heroes: Vec<String> = hero_picks(s).iter().take(2).filter_map(|(m, _, _)| ui::hero_img(backdrop(m))).collect(); want(s, heroes) }
+                if feeds { let heroes: Vec<String> = hero_picks(s).iter().take(2).filter_map(|(m, _, _)| ui::hero_img(backdrop(m))).collect(); want_priority(s, heroes) }
             }
             // Only for the genre still picked; an older pick's answer is dropped.
             Msg::Genre(i, g, r) => if i == s.selected && s.genre.as_ref() == Some(&g) { s.by_genre = Some((i, g, r)) },
@@ -1365,6 +1405,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= rotate_hero(s, tx);
+    changed |= sync_hero_backdrop(s);
     let caption = window::caption();
     if caption != s.caption { s.caption = caption; changed = true }
     // macOS: the window also leaves fullscreen by its green button or the menu bar's.
@@ -1535,14 +1576,42 @@ fn on_focus(s: &mut State, focused: bool, _: &mut Tx) {
 }
 
 /// Show hero title `i` for a full `HERO_EVERY`, its dot filling from empty, and fetch the next
-/// one's backdrop so it shows at once when its turn comes.
+/// backdrop at priority so it is decoded before its turn comes.
 fn show_hero(s: &mut State, i: usize) {
     let picks = hero_picks(s);
-    if let Some(next) = picks.get((i + 1) % picks.len().max(1)).and_then(|(m, _, _)| ui::hero_img(backdrop(m))) { want(s, [next]) }
+    let n = picks.len();
+    if n > 0 {
+        let (m, _, _) = &picks[(i + 1) % n];
+        if let Some(next) = ui::hero_img(backdrop(m)) { want_priority(s, [next]) }
+    }
     s.hero = i;
     s.hero_at = Instant::now();
     s.hero_fill = dot_fill();
     s.hero_round += 1;
+}
+
+/// Keep the hero's backdrop stack current: show the newest decoded backdrop, holding the old
+/// one underneath until the next image has arrived, and prefetch the next at priority so the
+/// carousel never flashes a placeholder between titles.
+fn sync_hero_backdrop(s: &mut State) -> bool {
+    if s.page != Page::Home { return false }
+    let picks = hero_picks(s);
+    if picks.is_empty() { return false }
+    let key_at = |i: usize| ui::hero_img(backdrop(&picks[i % picks.len()].0));
+    let cur = s.hero.min(picks.len() - 1);
+    let mut changed = false;
+    if let Some(k) = key_at(cur) {
+        if s.images.contains_key(&k) {
+            if s.hero_bg.as_deref() != Some(k.as_str()) {
+                s.hero_prev = s.hero_bg.replace(k);
+                changed = true;
+            }
+        } else {
+            want_priority(s, [k]);
+        }
+    }
+    if let Some(next) = key_at(cur + 1) { want_priority(s, [next]) }
+    changed
 }
 
 fn dot_fill() -> Tween<[f32; 4]> { Tween::linear([0.0, 0.0, 0.0, 8.0], [0.0, 0.0, DOT_W, 8.0], HERO_EVERY) }

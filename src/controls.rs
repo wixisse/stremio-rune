@@ -329,9 +329,9 @@ fn option(key: String, words: String, under: &str, on: bool) -> El {
 fn heading(t: &str) -> El { label(t, 12.0, 600.0, ink(0.45)).pt(12.0).px(14.0) }
 fn section_title(t: &str) -> El { label(t, 16.0, 700.0, ink(0.9)).pt(16.0).pb(4.0).px(14.0) }
 
-/// A panel over the video's right edge, frosted: the video blurs behind it.
+/// A panel over the video's right edge: a dark translucent sheet.
 fn panel(s: &State, key: &str, title: &str, list: El) -> El {
-    glass(col().key(key.to_string()).w(SUBS_W).h_full().pt(22.0 + top(s)).px(14.0).gap(12.0)).fill(bg().alpha(0.72))
+    glass(col().key(key.to_string()).w(SUBS_W).h_full().pt(22.0 + top(s)).px(14.0).gap(12.0)).fill(bg().alpha(0.9))
         .transition(Transition::offset(SUBS_W, 0.0).combined(Transition::opacity()))
         .child(row().w_full().px(6.0).center_y()
             .child(label(title.to_string(), 22.0, 700.0, Color::WHITE).grow(1.0))
