@@ -86,19 +86,20 @@ fn drift(duration: f32) -> Transition {
 /// for its image when laid out within a screen of the viewport, and each move there (a scroll)
 /// marks it used, so the cache keeps what's on screen.
 fn picture(s: &State, url: Option<&str>) -> El {
-    let mut e = el().fill(ink(0.05));
-    let Some(u) = url else { return e };
-    // The decoded image mounts as its own layer so it fades in over the placeholder when it
-    // arrives (keyed by URL), instead of popping in on the element that was already there.
-    if let Some(img) = s.images.get(u) {
-        let layer = all(el().key(format!("img-{u}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(quick_fade()));
-        e = e.child(layer);
-    }
+    let Some(u) = url else { return el().fill(ink(0.05)) };
+    // The decoded image replaces the placeholder with its own key, so it mounts with a quick
+    // fade. The pixels go on the element itself (as the layout gives it its box), not on an
+    // inset layer.
+    let mut e = match s.images.get(u) {
+        Some(img) => el().key(format!("pic-{u}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(quick_fade()),
+        None => el().key(format!("pic-wait-{u}")).fill(ink(0.05)),
+    };
     let key = u.to_string();
-    e.on_layout_tx(move |s: &mut State, [_, y, _, h], tx| {
+    e = e.on_layout_tx(move |s: &mut State, [_, y, _, h], tx| {
         tx.live_only();
         if y < s.view_h * 2.0 && y + h > -s.view_h { want(s, [key.clone()]) }
-    })
+    });
+    e
 }
 
 /// Image keys for where they show, at the widest the window gets (the screen's width).
