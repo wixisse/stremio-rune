@@ -104,6 +104,8 @@ enum Msg {
     CastStatus(String, Value),
     /// A title's cast with photos, from one of the addons asked (see `open_meta`).
     Cast(String, Vec<Value>),
+    /// Wikipedia headshots for a title's people (name, image url), for the detail page.
+    Photos(String, Vec<(String, String)>),
     /// Search answers: (query, index into `search.cats`, metas).
     Search(String, usize, Vec<Value>),
     /// The streaming server's `/settings`, or why not (it's down).
@@ -169,6 +171,9 @@ struct State {
     /// The open title's cast with photos and roles (an addon's `app_extras.cast`), when an
     /// addon built on TMDB gives them; Cinemeta's are names only.
     people: Vec<Value>,
+    /// Headshot URLs by person name (Wikipedia, or a meta addon's cast photos), for the detail
+    /// page's Cast & Crew faces.
+    photos: HashMap<String, String>,
     /// Home rows (catalog index, or `UP_NEXT`): the first card shown, which way the last page
     /// turned (±1), catalogs with a further page on the way or none left, the row under the
     /// mouse (arrow keys page it), and sideways wheel travel since the last turn.
@@ -388,6 +393,7 @@ fn state() -> State {
         library: vec![],
         saved: vec![],
         people: vec![],
+        photos: HashMap::new(),
         row_at: HashMap::new(),
         row_dir: 1.0,
         more_loading: HashSet::new(),
@@ -741,6 +747,7 @@ fn image_agent() -> &'static ureq::Agent {
             .timeout_global(Some(Duration::from_secs(20)))
             .max_idle_connections(32)
             .max_idle_connections_per_host(8)
+            .user_agent("stremio-rune/0.2 (https://github.com/wixisse/stremio-rune)")
             .build()
             .new_agent()
     })
@@ -1044,6 +1051,7 @@ fn open_meta(s: &mut State, ty: String, id: String) {
     spawn(s, move || Ok(Msg::Meta(i, get(&url)?["meta"].clone())));
     // Photos for the cast: the first other addon with any wins; one that fails stays quiet.
     s.people.clear();
+    s.photos.clear();
     for url in others {
         let id = id.clone();
         spawn(s, move || Ok(Msg::Cast(id, get(&url).ok().map(|r| cast_of(&r["meta"])).unwrap_or_default())));
@@ -1059,6 +1067,52 @@ fn movie_video(meta: &Value, id: &str) -> String {
 /// An addon meta's cast with photos (`app_extras.cast`: name, character, photo).
 fn cast_of(meta: &Value) -> Vec<Value> {
     meta["app_extras"]["cast"].as_array().into_iter().flatten().filter(|c| c["name"].is_string()).cloned().collect()
+}
+
+/// The people whose faces the detail page shows: the director(s), the first cast, the writers.
+fn people_names(meta: &Value) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (key, limit) in [("director", 3usize), ("cast", 8), ("writer", 3)] {
+        for n in meta[key].as_array().into_iter().flatten().filter_map(Value::as_str).take(limit) {
+            if !n.is_empty() && !names.iter().any(|x| x == n) { names.push(n.to_string()) }
+        }
+    }
+    names
+}
+
+/// A person's Wikipedia headshot, looked up by name (no API key needed). Direct page first, then
+/// a search for an actor/film page, since bare names can be ambiguous.
+fn wikipedia_photo(name: &str) -> Option<String> {
+    let ua = "stremio-rune/0.2 (https://github.com/wixisse/stremio-rune)";
+    let get = |url: String| -> Option<Value> {
+        let mut res = image_agent().get(&url).header("User-Agent", ua).call().ok()?;
+        let text = res.body_mut().read_to_string().ok()?;
+        serde_json::from_str(&text).ok()
+    };
+    let thumb = |v: &Value| -> Option<String> {
+        let pages = v["query"]["pages"].as_array()?;
+        let u = pages.iter().find_map(|p| p["thumbnail"]["source"].as_str())?;
+        Some(if u.starts_with("//") { format!("https:{u}") } else { u.to_string() })
+    };
+    let direct = format!("https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&redirects=1&prop=pageimages&piprop=thumbnail&pithumbsize=320&titles={}", url_enc(name));
+    if let Some(u) = get(direct).as_ref().and_then(thumb) { return Some(u) }
+    let search = format!("https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&redirects=1&generator=search&gsrsearch={}&gsrlimit=1&prop=pageimages&piprop=thumbnail&pithumbsize=320", url_enc(&format!("{name} actor film")));
+    get(search).as_ref().and_then(thumb)
+}
+
+/// Fetch headshots for a title's people off the UI thread; the photos land in `photos`.
+fn fetch_photos(s: &State, id: &str, names: Vec<String>) {
+    let (id, tx, wake) = (id.to_string(), s.tx.clone(), s.waker.clone());
+    std::thread::spawn(move || {
+        let found: Vec<(String, String)> = std::thread::scope(|scope| {
+            let workers: Vec<_> = names.into_iter().map(|n| scope.spawn(move || wikipedia_photo(&n).map(|u| (n, u)))).collect();
+            workers.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+        });
+        if !found.is_empty() {
+            let _ = tx.send(Msg::Photos(id, found));
+            if let Some(w) = &wake { w() }
+        }
+    });
 }
 
 /// Continue Watching: open the title with the last video's streams, starting where you left off.
@@ -1402,6 +1456,13 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                     .or_else(|| ui::seasons(&meta).into_iter().find(|&n| n > 0))
                     .unwrap_or(0);
                 if s.people.is_empty() { s.people = cast_of(&meta) }
+                for c in &s.people {
+                    if let (Some(n), Some(u)) = (c["name"].as_str(), c["photo"].as_str().filter(|u| !u.is_empty())) {
+                        s.photos.entry(n.to_string()).or_insert_with(|| u.to_string());
+                    }
+                }
+                let names = people_names(&meta);
+                if !names.is_empty() { fetch_photos(s, &id, names); }
                 s.meta = Some(meta);
                 s.status.clear();
                 // Movies preload their streams for Play; Continue Watching opens them at once.
@@ -1426,7 +1487,17 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 }
             }
             Msg::CastStatus(id, status) => cast::landed(s, id, status),
-            Msg::Cast(id, cast) => if id == s.meta_id && s.people.is_empty() { s.people = cast },
+            Msg::Cast(id, cast) => if id == s.meta_id {
+                for c in &cast {
+                    if let (Some(n), Some(u)) = (c["name"].as_str(), c["photo"].as_str().filter(|u| !u.is_empty())) {
+                        s.photos.entry(n.to_string()).or_insert_with(|| u.to_string());
+                    }
+                }
+                if s.people.is_empty() { s.people = cast }
+            },
+            Msg::Photos(id, list) => if id == s.meta_id {
+                for (name, url) in list { s.photos.entry(name).or_insert(url); }
+            },
             Msg::Server(r) => s.server = Some(r),
             Msg::Discover(list) => s.store.discover = list,
             Msg::Preview(d) => { s.store.preview = Some(d); s.status.clear() }

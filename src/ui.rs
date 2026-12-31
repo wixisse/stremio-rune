@@ -608,13 +608,17 @@ fn episodes(s: &State, m: &Value, ty: &str, eps: Vec<&Value>) -> El {
 /// Cinemeta's names).
 pub fn credits(s: &State, m: &Value) -> Vec<(String, Vec<String>, Option<String>)> {
     let names = |k: &str| m[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    let photo = |name: &str| s.photos.get(name).cloned();
     let cast: Vec<(String, String, Option<String>)> = if s.people.is_empty() {
-        names("cast").into_iter().map(|n| (n, "Cast".to_string(), None)).collect()
+        names("cast").into_iter().map(|n| { let p = photo(&n); (n, "Cast".to_string(), p) }).collect()
     } else {
-        s.people.iter().map(|c| (s_(&c["name"]).to_string(), c["character"].as_str().filter(|r| !r.is_empty()).unwrap_or("Cast").to_string(),
-            c["photo"].as_str().filter(|u| !u.is_empty()).map(String::from))).collect()
+        s.people.iter().map(|c| {
+            let name = s_(&c["name"]).to_string();
+            let p = c["photo"].as_str().filter(|u| !u.is_empty()).map(String::from).or_else(|| photo(&name));
+            (name, c["character"].as_str().filter(|r| !r.is_empty()).unwrap_or("Cast").to_string(), p)
+        }).collect()
     };
-    let crew = |k: &str, role: &str| names(k).into_iter().map(|n| (n, role.to_string(), None)).collect::<Vec<_>>();
+    let crew = |k: &str, role: &str| names(k).into_iter().map(|n| { let p = photo(&n); (n, role.to_string(), p) }).collect::<Vec<_>>();
     let mut people: Vec<(String, Vec<String>, Option<String>)> = vec![];
     for (name, role, photo) in crew("director", "Director").into_iter().chain(cast).chain(crew("writer", "Writer")) {
         match people.iter_mut().find(|(p, _, _)| *p == name) {
