@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Stremio Rune
+GenericName=Media Center
+Comment=Native Stremio client built with the Rune UI framework
+Exec=stremio-rune %U
+Icon=stremio-rune
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=stremio;movies;shows;streaming;torrents;
+StartupNotify=true

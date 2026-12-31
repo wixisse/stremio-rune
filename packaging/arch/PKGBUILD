@@ -1,0 +1,29 @@
+# Arch/Omarchy package for the Linux port of stremio-rune.
+# The source archive is made locally by ./make-source.sh from this checkout and the patched
+# Rune checkout beside it (../rune), so no network source is needed.
+pkgname=stremio-rune
+pkgver=0.2.9
+pkgrel=1
+pkgdesc="Native Stremio client built with the Rune UI framework"
+arch=('x86_64' 'aarch64')
+url="https://github.com/prodBirdy/stremio-rune"
+license=('MIT')
+depends=('mpv' 'xdg-utils' 'hicolor-icon-theme')
+optdepends=('nodejs: run the Stremio streaming server (or Node from mise)')
+provides=('stremio-rune')
+options=(!lto)
+source=("stremio-rune-$pkgver-linux.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/stremio-rune-$pkgver"
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=~"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$srcdir/stremio-rune-$pkgver"
+  install -Dm755 target/release/stremio-rune "$pkgdir/usr/bin/stremio-rune"
+  install -Dm644 packaging/arch/stremio-rune.desktop "$pkgdir/usr/share/applications/stremio-rune.desktop"
+  install -Dm644 packaging/arch/stremio-rune.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/stremio-rune.png"
+}

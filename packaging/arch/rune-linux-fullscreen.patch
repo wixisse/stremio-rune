@@ -1,0 +1,66 @@
+diff --git a/crates/rune/src/window.rs b/crates/rune/src/window.rs
+index bab0b4d..835819e 100644
+--- a/crates/rune/src/window.rs
++++ b/crates/rune/src/window.rs
+@@ -79,7 +79,7 @@ mod tests;
+ pub(crate) enum WakeEvent {
+     DisplayTick(usize),
+     App(usize), Live(usize), Window(usize, WindowRequest), Focus(usize),
+-    Position(usize, (i32, i32)), Level(usize, bool),
++    Position(usize, (i32, i32)), Level(usize, bool), Fullscreen(usize, bool),
+     Place(usize, crate::windows::PlaceRequest),
+     Frame(usize, crate::window::frame::FrameRequest),
+     /// The app was reopened (macOS: its Dock icon clicked); for `Windows`, not one host.
+@@ -262,7 +262,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
+     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
+         let slot = match &event {
+             WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i)
+-                | WakeEvent::Position(i, _) | WakeEvent::Level(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _) => *i,
++                | WakeEvent::Position(i, _) | WakeEvent::Level(i, _) | WakeEvent::Fullscreen(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _) => *i,
+             WakeEvent::Reopen => {
+                 self.reopen(event_loop);
+                 self.cleanup(event_loop);
+diff --git a/crates/rune/src/window/events.rs b/crates/rune/src/window/events.rs
+index 4e3497b..dbea565 100644
+--- a/crates/rune/src/window/events.rs
++++ b/crates/rune/src/window/events.rs
+@@ -129,6 +129,7 @@ impl<S: 'static> Host<S> {
+             WakeEvent::Position(_, position) => self.set_position(event_loop, position),
+             WakeEvent::Place(_, place) => self.place(event_loop, place),
+             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
++            WakeEvent::Fullscreen(_, on) => self.set_fullscreen(on),
+             WakeEvent::Frame(_, mut request) => {
+                 request.spring = (request.animate && !self.rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
+                 self.rt.window_frame = Some(self.rt.window_frame.unwrap_or_default().merge(request));
+diff --git a/crates/rune/src/window/handle.rs b/crates/rune/src/window/handle.rs
+index 70f4f02..7fe84bf 100644
+--- a/crates/rune/src/window/handle.rs
++++ b/crates/rune/src/window/handle.rs
+@@ -72,6 +72,10 @@ impl WindowHandle {
+     pub fn set_always_on_top(&self, on: bool) {
+         self.send(move |slot| WakeEvent::Level(slot, on));
+     }
++    /// Enter or leave borderless fullscreen (winit `set_fullscreen`).
++    pub fn set_fullscreen(&self, on: bool) {
++        self.send(move |slot| WakeEvent::Fullscreen(slot, on));
++    }
+     /// Physical desktop pixels; retained across recreation. Unsupported on Wayland.
+     pub fn set_position(&self, position: (i32, i32)) {
+         self.send(move |slot| WakeEvent::Position(slot, position));
+diff --git a/crates/rune/src/window/lifecycle.rs b/crates/rune/src/window/lifecycle.rs
+index 5ba991d..bcc89b1 100644
+--- a/crates/rune/src/window/lifecycle.rs
++++ b/crates/rune/src/window/lifecycle.rs
+@@ -22,6 +22,12 @@ impl<S: 'static> Host<S> {
+         self.sync_origin();
+     }
+ 
++    pub(super) fn set_fullscreen(&mut self, on: bool) {
++        if let Some(w) = self.win.as_ref() {
++            w.window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
++        }
++    }
++
+     pub(super) fn set_always_on_top(&mut self, event_loop: &ActiveEventLoop, on: bool) {
+         self.options.always_on_top = on;
+         self.macos_window.level = None;
