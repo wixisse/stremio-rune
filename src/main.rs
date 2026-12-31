@@ -190,6 +190,8 @@ struct State {
     /// flashing a placeholder while it downloads.
     hero_bg: Option<String>,
     hero_prev: Option<String>,
+    /// When a due hero turn started waiting for its backdrop (advances anyway after a beat).
+    hero_wait: Option<Instant>,
     /// The app window has focus (`on_focus`; a window Windows never activated hears nothing).
     /// Out of focus the hero holds still, so an idle app in the background draws nothing.
     focused: bool,
@@ -391,6 +393,7 @@ fn state() -> State {
         hero_round: 0,
         hero_bg: None,
         hero_prev: None,
+        hero_wait: None,
         focused: false,
         images: HashMap::new(),
         lru: HashMap::new(),
@@ -1610,8 +1613,13 @@ fn rotate_hero(s: &mut State, tx: &mut Tx) -> bool {
     if let Some(k) = hero_image_key(s, next) {
         if !s.images.contains_key(&k) {
             if !s.requested.contains(&k) { want_priority(s, [k]); }
-            tx.wake_after(Duration::from_millis(100));
-            return false;
+            // Wait for the backdrop so the title and picture change together, but never let a
+            // slow or failed download freeze the carousel: advance after a short beat regardless.
+            let waited = *s.hero_wait.get_or_insert_with(Instant::now);
+            if waited.elapsed() < Duration::from_millis(1500) {
+                tx.wake_after(Duration::from_millis(100));
+                return false;
+            }
         }
     }
     show_hero(s, next);
@@ -1634,6 +1642,7 @@ fn show_hero(s: &mut State, i: usize) {
     }
     s.hero = i;
     s.hero_at = Instant::now();
+    s.hero_wait = None;
     s.hero_fill = dot_fill();
     s.hero_round += 1;
 }

@@ -318,8 +318,11 @@ fn hero(s: &State) -> El {
     let info = headline(m, Some(kicker.clone())).child(el().h(8.0))
         .child(primary(s, "watch", "Watch now").self_start().on_press(move |s: &mut State| open_meta(s, click_ty.clone(), click_id.clone())))
         .key(format!("hero-info-{id}"))
+        // The outgoing caption fades quickly; the incoming one waits a beat, then rises in, so
+        // the two titles never sit on top of each other as a double exposure.
         .transition(Transition::asymmetric(Transition::offset(0.0, 14.0).combined(Transition::opacity()), Transition::opacity())
-            .springs(SpringPair::new(Spring::new(0.6, 0.0), Spring::new(0.4, 0.0))));
+            .springs(SpringPair::new(Spring::new(0.55, 0.0), Spring::new(0.25, 0.0))))
+        .enter_delay(0.10);
     // The current dot stretches into a track that fills while its title stays up: a render-time
     // tween, so the fill moves without rebuilding the page.
     let mut dots = row().gap(8.0).center_y();
@@ -334,10 +337,15 @@ fn hero(s: &State) -> El {
     // Backdrop layers from `sync_hero_backdrop`: the previous decoded image stays underneath
     // while the current one fades in over it, so a turn never flashes a dark placeholder.
     let mut layers = vec![all(el().fill(ink(0.05)))];
-    for key in [s.hero_prev.as_ref(), s.hero_bg.as_ref()].into_iter().flatten() {
-        if let Some(img) = s.images.get(key) {
-            layers.push(all(el().key(format!("hero-bg-{key}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(drift(1.15))));
-        }
+    // The previous backdrop sits underneath with no exit animation: when it is later dropped
+    // it must vanish at once, since Rune paints an exiting layer above the rest (which showed
+    // the backdrop from two turns ago as a ghost over every transition).
+    if s.hero_prev != s.hero_bg
+        && let Some(key) = &s.hero_prev && let Some(img) = s.images.get(key) {
+        layers.push(all(el().key(format!("hero-bg-{key}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(Transition::none())));
+    }
+    if let Some(key) = &s.hero_bg && let Some(img) = s.images.get(key) {
+        layers.push(all(el().key(format!("hero-bg-{key}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(drift(1.15))));
     }
     // From the window top, under the title strip; what's in it stays below the strip.
     // The hero's element also asks for its current backdrop on layout (the picture helpers
