@@ -109,7 +109,7 @@ pub fn view(s: &State) -> El {
         let Some(items) = r.get(&i).filter(|v| !v.is_empty()) else { continue };
         let mut grid = row().key(format!("sg-{i}-{q}")).w_full().equal_columns(7).gap(22.0);
         for (n, m) in items.iter().enumerate() {
-            grid = grid.child(enter(poster_card(s, m, format!("s{i}-{}", s_(&m["id"]))), Transition::opacity(), stagger(n)));
+            grid = grid.child(enter(poster_card(s, m, format!("s{i}-{}", s_(&m["id"]))), quick_fade(), stagger(n)));
         }
         page = page.child(col().key(format!("sr-{i}-{q}")).w_full().gap(16.0).transition(rise(10.0))
             .child(label(c.name.clone(), 24.0, 600.0, Color::WHITE)).child(grid));

@@ -62,7 +62,7 @@ fn image_budget() -> usize {
 }
 /// Downloaded image files kept, so an image dropped from the decoded ones decodes again
 /// without the network (a card's file is a tenth of its pixels).
-const FILE_BUDGET: usize = 32 << 20;
+const FILE_BUDGET: usize = 64 << 20;
 /// Image fetch threads: enough to hide latency, few enough that the first images aren't starved.
 const IMAGE_WORKERS: usize = 8;
 
@@ -732,9 +732,20 @@ fn image_agent() -> &'static ureq::Agent {
     })
 }
 
-/// Fetch (or find in `files`) and decode an image key (a URL, sized by `sized` or else capped
-/// at 1280 px wide). Decoding here also covers WebP, which metahub serves and Rune's ImageCache
-/// can't decode on desktop.
+/// Where a downloaded image file is cached on disk (`~/.cache/stremio-rune/images`), so the
+/// next launch or a revisit after eviction decodes it without touching the network.
+fn disk_cache_path(url: &str) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    Some(base.join("stremio-rune").join("images").join(format!("{:016x}.img", h.finish())))
+}
+
+/// Fetch (or find in `files` or the disk cache) and decode an image key (a URL, sized by
+/// `sized` or else capped at 1280 px wide). Decoding here also covers WebP, which metahub serves
+/// and Rune's ImageCache can't decode on desktop.
 fn load_image(key: &str, files: &Mutex<Files>) -> Option<image::RgbaImage> {
     let (url, w) = key.rsplit_once("#w").and_then(|(u, w)| Some((u, w.parse().ok()?))).unwrap_or((key, 1280));
     let fetch = |u: &String| {
@@ -742,8 +753,21 @@ fn load_image(key: &str, files: &Mutex<Files>) -> Option<image::RgbaImage> {
         let file = match file {
             Some(f) => f,
             None => {
-                let f: Arc<[u8]> = image_agent().get(u).call().ok()?.body_mut().read_to_vec().ok()?.into();
-                DOWNLOADED.fetch_add(f.len(), std::sync::atomic::Ordering::Relaxed);
+                let disk = disk_cache_path(u);
+                let cached = disk.as_ref().and_then(|p| std::fs::read(p).ok()).map(Arc::<[u8]>::from);
+                let f: Arc<[u8]> = match cached {
+                    Some(f) => f,
+                    None => {
+                        let f: Arc<[u8]> = image_agent().get(u).call().ok()?.body_mut().read_to_vec().ok()?.into();
+                        DOWNLOADED.fetch_add(f.len(), std::sync::atomic::Ordering::Relaxed);
+                        if let Some(p) = &disk {
+                            if let Some(dir) = p.parent() { let _ = std::fs::create_dir_all(dir); }
+                            let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
+                            if std::fs::write(&tmp, &f).is_ok() { let _ = std::fs::rename(&tmp, p); }
+                        }
+                        f
+                    }
+                };
                 files.lock().unwrap().put(u, f.clone());
                 f
             }
@@ -1342,7 +1366,11 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 // and the next's now; each turn then fetches the one after (`show_hero`).
                 let feeds = hero_sources(s).contains(&HeroSource::Catalog(i));
                 s.items.insert(i, items);
-                if feeds { let heroes: Vec<String> = hero_picks(s).iter().take(2).filter_map(|(m, _, _)| ui::hero_img(backdrop(m))).collect(); want_priority(s, heroes) }
+                if feeds {
+                    let heroes: Vec<String> = (0..2).filter_map(|i| hero_image_key(s, i))
+                        .filter(|k| !s.requested.contains(k) && !s.images.contains_key(k)).collect();
+                    if !heroes.is_empty() { want_priority(s, heroes) }
+                }
             }
             // Only for the genre still picked; an older pick's answer is dropped.
             Msg::Genre(i, g, r) => if i == s.selected && s.genre.as_ref() == Some(&g) { s.by_genre = Some((i, g, r)) },
@@ -1557,14 +1585,36 @@ fn cursor_selftest(s: &mut State, tx: &mut Tx) {
     if next { STEP.store(step + 1, Ordering::Relaxed) }
 }
 
-/// Advance the Home hero every `HERO_EVERY`, and schedule the next look. Only on Home.
+/// The image key for hero title `i` (`hero_order` index), without cloning any metadata.
+fn hero_image_key(s: &State, i: usize) -> Option<String> {
+    let order = hero_order(s);
+    if order.is_empty() { return None }
+    let (src, n) = order[i % order.len()];
+    let m = match src {
+        HeroSource::Catalog(c) => s.items.get(&c)?.get(n)?,
+        HeroSource::Watchlist => s.saved.get(n)?,
+        HeroSource::UpNext => s.library.get(n)?,
+    };
+    ui::hero_img(backdrop(m))
+}
+
+/// Advance the Home hero every `HERO_EVERY`, and schedule the next look. Only on Home. Holds the
+/// turn until the next backdrop is decoded, so the title and image change together.
 fn rotate_hero(s: &mut State, tx: &mut Tx) -> bool {
     if s.page != Page::Home || !s.focused { return false }
     let n = hero_order(s).len();
     if n < 2 { return false }
     let left = HERO_EVERY.saturating_sub(s.hero_at.elapsed());
     if !left.is_zero() { tx.wake_after(left); return false }
-    show_hero(s, (s.hero + 1) % n);
+    let next = (s.hero + 1) % n;
+    if let Some(k) = hero_image_key(s, next) {
+        if !s.images.contains_key(&k) {
+            if !s.requested.contains(&k) { want_priority(s, [k]); }
+            tx.wake_after(Duration::from_millis(100));
+            return false;
+        }
+    }
+    show_hero(s, next);
     tx.wake_after(HERO_EVERY);
     true
 }
@@ -1578,11 +1628,9 @@ fn on_focus(s: &mut State, focused: bool, _: &mut Tx) {
 /// Show hero title `i` for a full `HERO_EVERY`, its dot filling from empty, and fetch the next
 /// backdrop at priority so it is decoded before its turn comes.
 fn show_hero(s: &mut State, i: usize) {
-    let picks = hero_picks(s);
-    let n = picks.len();
-    if n > 0 {
-        let (m, _, _) = &picks[(i + 1) % n];
-        if let Some(next) = ui::hero_img(backdrop(m)) { want_priority(s, [next]) }
+    if let Some(next) = hero_image_key(s, i + 1)
+        && !s.images.contains_key(&next) && !s.requested.contains(&next) {
+        want_priority(s, [next]);
     }
     s.hero = i;
     s.hero_at = Instant::now();
@@ -1595,22 +1643,20 @@ fn show_hero(s: &mut State, i: usize) {
 /// carousel never flashes a placeholder between titles.
 fn sync_hero_backdrop(s: &mut State) -> bool {
     if s.page != Page::Home { return false }
-    let picks = hero_picks(s);
-    if picks.is_empty() { return false }
-    let key_at = |i: usize| ui::hero_img(backdrop(&picks[i % picks.len()].0));
-    let cur = s.hero.min(picks.len() - 1);
+    let Some(k) = hero_image_key(s, s.hero) else { return false };
     let mut changed = false;
-    if let Some(k) = key_at(cur) {
-        if s.images.contains_key(&k) {
-            if s.hero_bg.as_deref() != Some(k.as_str()) {
-                s.hero_prev = s.hero_bg.replace(k);
-                changed = true;
-            }
-        } else {
-            want_priority(s, [k]);
+    if s.images.contains_key(&k) {
+        if s.hero_bg.as_deref() != Some(k.as_str()) {
+            s.hero_prev = s.hero_bg.replace(k);
+            changed = true;
         }
+    } else if !s.requested.contains(&k) {
+        want_priority(s, [k]);
     }
-    if let Some(next) = key_at(cur + 1) { want_priority(s, [next]) }
+    if let Some(next) = hero_image_key(s, s.hero + 1)
+        && !s.images.contains_key(&next) && !s.requested.contains(&next) {
+        want_priority(s, [next]);
+    }
     changed
 }
 
@@ -2704,6 +2750,12 @@ mod tests {
     #[test]
     fn hero_advances_every_few_seconds_and_wraps() {
         let mut rt = runtime(|s| { demo(s); s.page = Page::Home });
+        // Decoded backdrops for the demo picks: a turn waits for its backdrop to be ready.
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let pixel = cache.rgba(1, 1, vec![255; 4]);
+        for i in 0..10 {
+            if let Some(k) = hero_image_key(&rt.state, i) { rt.state.images.insert(k, pixel.clone()); }
+        }
         let tick = |rt: &mut rune::Runtime<State>| rt.update(|s, tx| { rotate_hero(s, tx); });
         tick(&mut rt);
         assert_eq!(rt.state.hero, 0, "not before its time");

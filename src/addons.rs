@@ -146,7 +146,7 @@ fn addon_card(s: &State, a: &Value, key: String, actions: El) -> El {
 
 fn grid(cards: Vec<El>) -> El {
     let mut g = row().w_full().equal_columns(2).gap(16.0).transition(rise(10.0));
-    for (i, c) in cards.into_iter().enumerate() { g = g.child(enter(c, Transition::opacity(), stagger(i))) }
+    for (i, c) in cards.into_iter().enumerate() { g = g.child(enter(c, quick_fade(), stagger(i))) }
     g
 }
 

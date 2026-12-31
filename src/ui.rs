@@ -3,7 +3,7 @@
 
 use crate::*;
 use rune::tok::{TextStyle, motion};
-use rune::{Align, Color, Cursor, Cx, Cycle, Drag, El, GrowthSpec, Phase, ScrollSpec, Side, SurfaceFit, Transition, col, el, oklch, row, text, text_input};
+use rune::{Align, Color, Cursor, Cx, Cycle, Drag, El, GrowthSpec, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, col, el, oklch, row, text, text_input};
 use std::f32::consts::PI;
 
 #[path = "search.rs"]
@@ -70,6 +70,16 @@ fn row_stagger(r: usize) -> f32 {
     match r { UP_NEXT => 0.03, WATCHLIST => 0.06, i => 0.09 + i.min(8) as f32 * 0.045 }
 }
 
+/// A quick fade for thumbnails arriving: present at once without a long wait on the fade.
+fn quick_fade() -> Transition {
+    Transition::opacity().springs(SpringPair::new(Spring::new(0.18, 0.0), Spring::new(0.12, 0.0)))
+}
+
+/// A slow, soft dissolve for the hero carousel, so one backdrop melts into the next.
+fn drift(duration: f32) -> Transition {
+    Transition::opacity().springs(SpringPair::new(Spring::new(duration, 0.0), Spring::new(duration * 0.75, 0.0)))
+}
+
 /// An image by key (see `sized`), cover-filled, or a quiet placeholder while it loads. It asks
 /// for its image when laid out within a screen of the viewport, and each move there (a scroll)
 /// marks it used, so the cache keeps what's on screen.
@@ -79,7 +89,7 @@ fn picture(s: &State, url: Option<&str>) -> El {
     // The decoded image mounts as its own layer so it fades in over the placeholder when it
     // arrives (keyed by URL), instead of popping in on the element that was already there.
     if let Some(img) = s.images.get(u) {
-        let layer = all(el().key(format!("img-{u}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(Transition::opacity()));
+        let layer = all(el().key(format!("img-{u}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(quick_fade()));
         e = e.child(layer);
     }
     let key = u.to_string();
@@ -307,7 +317,9 @@ fn hero(s: &State) -> El {
     let (click_ty, click_id) = (ty.clone(), id.clone());
     let info = headline(m, Some(kicker.clone())).child(el().h(8.0))
         .child(primary(s, "watch", "Watch now").self_start().on_press(move |s: &mut State| open_meta(s, click_ty.clone(), click_id.clone())))
-        .key(format!("hero-info-{id}")).transition(rise(10.0));
+        .key(format!("hero-info-{id}"))
+        .transition(Transition::asymmetric(Transition::offset(0.0, 14.0).combined(Transition::opacity()), Transition::opacity())
+            .springs(SpringPair::new(Spring::new(0.6, 0.0), Spring::new(0.4, 0.0))));
     // The current dot stretches into a track that fills while its title stays up: a render-time
     // tween, so the fill moves without rebuilding the page.
     let mut dots = row().gap(8.0).center_y();
@@ -324,7 +336,7 @@ fn hero(s: &State) -> El {
     let mut layers = vec![all(el().fill(ink(0.05)))];
     for key in [s.hero_prev.as_ref(), s.hero_bg.as_ref()].into_iter().flatten() {
         if let Some(img) = s.images.get(key) {
-            layers.push(all(el().key(format!("hero-bg-{key}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(Transition::opacity())));
+            layers.push(all(el().key(format!("hero-bg-{key}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(drift(1.15))));
         }
     }
     // From the window top, under the title strip; what's in it stays below the strip.
@@ -368,7 +380,7 @@ fn home_row(s: &State, r: usize, title: &str, card: impl Fn(&Value) -> El) -> El
     let mut page = row().key(format!("page-{name}-{at}")).w_full().equal_columns(ROW_CARDS).gap(GAP)
         .transition(Transition::asymmetric(slide, Transition::opacity()));
     for (i, m) in row_items(s, r)[at..].iter().take(ROW_CARDS).enumerate() {
-        page = page.child(enter(card(m), Transition::opacity(), stagger(i)));
+        page = page.child(enter(card(m), quick_fade(), stagger(i)));
     }
     let arrow = |dir: i32| {
         let on = can_page(s, r, dir);
@@ -513,7 +525,7 @@ fn browse(s: &State, ty: &str) -> El {
             let key = format!("grid-{ty}-{}-{}", s.selected, s.genre.as_deref().unwrap_or("all"));
             let mut grid = row().key(key).w_full().equal_columns(7).gap(GAP).transition(rise(12.0));
             for (i, m) in items.iter().enumerate() {
-                grid = grid.child(enter(poster_card(s, m, format!("p-{}", s_(&m["id"]))), Transition::opacity(), stagger(i)));
+                grid = grid.child(enter(poster_card(s, m, format!("p-{}", s_(&m["id"]))), quick_fade(), stagger(i)));
             }
             page.child(grid)
         }
