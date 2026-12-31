@@ -192,6 +192,13 @@ struct State {
     hero_prev: Option<String>,
     /// When a due hero turn started waiting for its backdrop (advances anyway after a beat).
     hero_wait: Option<Instant>,
+    /// The incoming backdrop's dissolve and Ken Burns settle, read at draw time.
+    hero_fade: Tween<f32>,
+    hero_zoom: Tween<f32>,
+    /// The outgoing backdrop's own settle, while it still shows under a dissolve.
+    hero_prev_zoom: Tween<f32>,
+    /// When the finished outgoing backdrop can be dropped.
+    hero_prev_until: Option<Instant>,
     /// The app window has focus (`on_focus`; a window Windows never activated hears nothing).
     /// Out of focus the hero holds still, so an idle app in the background draws nothing.
     focused: bool,
@@ -389,11 +396,15 @@ fn state() -> State {
         wheel: (0.0, Instant::now()),
         hero: 0,
         hero_at: Instant::now(),
-        hero_fill: dot_fill(),
+        hero_fill: ui::carousel::dot_fill(),
         hero_round: 0,
         hero_bg: None,
         hero_prev: None,
         hero_wait: None,
+        hero_fade: Tween::linear(1.0, 1.0, Duration::ZERO),
+        hero_zoom: Tween::linear(1.0, 1.0, Duration::ZERO),
+        hero_prev_zoom: Tween::linear(1.0, 1.0, Duration::ZERO),
+        hero_prev_until: None,
         focused: false,
         images: HashMap::new(),
         lru: HashMap::new(),
@@ -1436,7 +1447,6 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= rotate_hero(s, tx);
-    changed |= sync_hero_backdrop(s);
     let caption = window::caption();
     if caption != s.caption { s.caption = caption; changed = true }
     // macOS: the window also leaves fullscreen by its green button or the menu bar's.
@@ -1588,88 +1598,20 @@ fn cursor_selftest(s: &mut State, tx: &mut Tx) {
     if next { STEP.store(step + 1, Ordering::Relaxed) }
 }
 
-/// The image key for hero title `i` (`hero_order` index), without cloning any metadata.
-fn hero_image_key(s: &State, i: usize) -> Option<String> {
-    let order = hero_order(s);
-    if order.is_empty() { return None }
-    let (src, n) = order[i % order.len()];
-    let m = match src {
-        HeroSource::Catalog(c) => s.items.get(&c)?.get(n)?,
-        HeroSource::Watchlist => s.saved.get(n)?,
-        HeroSource::UpNext => s.library.get(n)?,
-    };
-    ui::hero_img(backdrop(m))
-}
+/// The carousel's image key for hero slide `i` (thin wrapper over `ui::carousel`).
+fn hero_image_key(s: &State, i: usize) -> Option<String> { ui::carousel::image_key_at(s, i) }
 
-/// Advance the Home hero every `HERO_EVERY`, and schedule the next look. Only on Home. Holds the
-/// turn until the next backdrop is decoded, so the title and image change together.
-fn rotate_hero(s: &mut State, tx: &mut Tx) -> bool {
-    if s.page != Page::Home || !s.focused { return false }
-    let n = hero_order(s).len();
-    if n < 2 { return false }
-    let left = HERO_EVERY.saturating_sub(s.hero_at.elapsed());
-    if !left.is_zero() { tx.wake_after(left); return false }
-    let next = (s.hero + 1) % n;
-    if let Some(k) = hero_image_key(s, next) {
-        if !s.images.contains_key(&k) {
-            if !s.requested.contains(&k) { want_priority(s, [k]); }
-            // Wait for the backdrop so the title and picture change together, but never let a
-            // slow or failed download freeze the carousel: advance after a short beat regardless.
-            let waited = *s.hero_wait.get_or_insert_with(Instant::now);
-            if waited.elapsed() < Duration::from_millis(1500) {
-                tx.wake_after(Duration::from_millis(100));
-                return false;
-            }
-        }
-    }
-    show_hero(s, next);
-    tx.wake_after(HERO_EVERY);
-    true
-}
+/// Advance the Home hero carousel when its turn is up (see `ui::carousel::tick`).
+fn rotate_hero(s: &mut State, tx: &mut Tx) -> bool { ui::carousel::tick(s, tx) }
 
 /// Back in focus, the hero's title gets a full turn again.
 fn on_focus(s: &mut State, focused: bool, _: &mut Tx) {
     s.focused = focused;
-    if focused { show_hero(s, s.hero) }
+    if focused { ui::carousel::show(s, s.hero) }
 }
 
-/// Show hero title `i` for a full `HERO_EVERY`, its dot filling from empty, and fetch the next
-/// backdrop at priority so it is decoded before its turn comes.
-fn show_hero(s: &mut State, i: usize) {
-    if let Some(next) = hero_image_key(s, i + 1)
-        && !s.images.contains_key(&next) && !s.requested.contains(&next) {
-        want_priority(s, [next]);
-    }
-    s.hero = i;
-    s.hero_at = Instant::now();
-    s.hero_wait = None;
-    s.hero_fill = dot_fill();
-    s.hero_round += 1;
-}
-
-/// Keep the hero's backdrop stack current: show the newest decoded backdrop, holding the old
-/// one underneath until the next image has arrived, and prefetch the next at priority so the
-/// carousel never flashes a placeholder between titles.
-fn sync_hero_backdrop(s: &mut State) -> bool {
-    if s.page != Page::Home { return false }
-    let Some(k) = hero_image_key(s, s.hero) else { return false };
-    let mut changed = false;
-    if s.images.contains_key(&k) {
-        if s.hero_bg.as_deref() != Some(k.as_str()) {
-            s.hero_prev = s.hero_bg.replace(k);
-            changed = true;
-        }
-    } else if !s.requested.contains(&k) {
-        want_priority(s, [k]);
-    }
-    if let Some(next) = hero_image_key(s, s.hero + 1)
-        && !s.images.contains_key(&next) && !s.requested.contains(&next) {
-        want_priority(s, [next]);
-    }
-    changed
-}
-
-fn dot_fill() -> Tween<[f32; 4]> { Tween::linear([0.0, 0.0, 0.0, 8.0], [0.0, 0.0, DOT_W, 8.0], HERO_EVERY) }
+/// Show hero slide `i` for a full turn.
+fn show_hero(s: &mut State, i: usize) { ui::carousel::show(s, i) }
 
 /// Fake data for headless `--snap … --scene <name>` renders.
 fn demo(s: &mut State) {

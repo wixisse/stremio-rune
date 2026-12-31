@@ -14,6 +14,8 @@ pub use controls::language;
 #[cfg(test)]
 pub use controls::{VOL_W, qualities, resolution};
 use controls::player;
+#[path = "carousel.rs"]
+pub mod carousel;
 #[path = "settings.rs"]
 pub mod settings;
 #[path = "addons.rs"]
@@ -310,63 +312,6 @@ fn headline(m: &Value, kicker: Option<String>) -> El {
 
 // ---- pages ----
 
-fn hero(s: &State) -> El {
-    let picks = hero_picks(s);
-    let Some((m, kicker, _)) = picks.get(s.hero.min(picks.len().saturating_sub(1))) else { return el().w_full().h(HERO_H + top(s)) };
-    let (ty, id) = (s_(&m["type"]).to_string(), s_(&m["id"]).to_string());
-    let (click_ty, click_id) = (ty.clone(), id.clone());
-    let info = headline(m, Some(kicker.clone())).child(el().h(8.0))
-        .child(primary(s, "watch", "Watch now").self_start().on_press(move |s: &mut State| open_meta(s, click_ty.clone(), click_id.clone())))
-        .key(format!("hero-info-{id}"))
-        // The outgoing caption fades quickly; the incoming one waits a beat, then rises in, so
-        // the two titles never sit on top of each other as a double exposure.
-        .transition(Transition::asymmetric(Transition::offset(0.0, 14.0).combined(Transition::opacity()), Transition::opacity())
-            .springs(SpringPair::new(Spring::new(0.55, 0.0), Spring::new(0.25, 0.0))))
-        .enter_delay(0.10);
-    // The current dot stretches into a track that fills while its title stays up: a render-time
-    // tween, so the fill moves without rebuilding the page.
-    let mut dots = row().gap(8.0).center_y();
-    for i in 0..picks.len() {
-        let on = i == s.hero.min(picks.len() - 1);
-        let mut dot = el().key(format!("dot-{i}")).h(8.0).w(if on { DOT_W } else { 8.0 }).radius(4.0)
-            .fill(ink(0.35)).clip_rounded(4.0).motion(motion::SNAPPY);
-        if on && s.focused { dot = dot.child(dot_fill(s)) }
-        dots = dots.child(tap(dot).on_press(move |s: &mut State| show_hero(s, i)));
-    }
-    let [_, side, fade, scrim] = backdrop_layer(s, None);
-    // Backdrop layers from `sync_hero_backdrop`: the previous decoded image stays underneath
-    // while the current one fades in over it, so a turn never flashes a dark placeholder.
-    let mut layers = vec![all(el().fill(ink(0.05)))];
-    // The previous backdrop sits underneath with no exit animation: when it is later dropped
-    // it must vanish at once, since Rune paints an exiting layer above the rest (which showed
-    // the backdrop from two turns ago as a ghost over every transition).
-    if s.hero_prev != s.hero_bg
-        && let Some(key) = &s.hero_prev && let Some(img) = s.images.get(key) {
-        layers.push(all(el().key(format!("hero-bg-{key}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(Transition::none())));
-    }
-    if let Some(key) = &s.hero_bg && let Some(img) = s.images.get(key) {
-        layers.push(all(el().key(format!("hero-bg-{key}")).pixels_fit(img.pixels(), SurfaceFit::Fill).transition(drift(1.15))));
-    }
-    // From the window top, under the title strip; what's in it stays below the strip.
-    // The hero's element also asks for its current backdrop on layout (the picture helpers
-    // only request images they render; the backdrop layers are driven by `sync_hero_backdrop`).
-    let mut hero = el().key("hero").w_full().h(HERO_H + top(s));
-    if let Some(key) = hero_img(backdrop(m)) {
-        hero = hero.on_layout_tx(move |s: &mut State, _, tx| { tx.live_only(); want(s, [key.clone()]); });
-    }
-    for layer in layers { hero = hero.child(layer) }
-    hero.child(side).child(fade).child(scrim)
-        .child(info.pin(Some(PAD), None, None, Some(40.0)))
-        .child(dots.pin(None, None, Some(PAD), Some(56.0)))
-}
-
-/// The current dot's fill over `HERO_EVERY`: a smooth render-time tween, keyed by round so
-/// each title's fill starts empty. It draws every frame while Home is up and focused (the
-/// hero pauses unfocused, so a background window draws nothing).
-fn dot_fill(s: &State) -> El {
-    el().key(format!("fill-{}", s.hero_round)).h(8.0).w(DOT_W).fill(Color::WHITE).live_rect(&s.hero_fill)
-}
-
 /// A 16:9 card with an optional progress bar over the image, and two lines under it.
 fn landscape(s: &State, key: String, url: Option<String>, title: String, sub: String, done: Option<f32>) -> El {
     let mut image = picture(s, card_img(url).as_deref()).w_full().aspect_ratio(16.0 / 9.0).radius(14.0).clip_rounded(14.0)
@@ -463,7 +408,7 @@ fn pending_row(s: &State, i: usize) -> El {
 /// Every catalog's row, as Stremio's board has them: addons in the account's order, catalogs in
 /// their manifest's; those that need an extra stay off (`catalogs`), as do those with no titles.
 fn home(s: &State) -> El {
-    let mut page = col().w_full().gap(36.0).pb(56.0).child(hero(s));
+    let mut page = col().w_full().gap(36.0).pb(56.0).child(carousel::view(s));
     if !s.library.is_empty() { page = page.child(up_next(s)) }
     if !s.saved.is_empty() { page = page.child(watchlist(s)) }
     // The first catalog feeds the hero; its row starts after the hero's picks (`row_items`).
